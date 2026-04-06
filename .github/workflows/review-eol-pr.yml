@@ -1,0 +1,99 @@
+name: AI PR Review
+
+on:
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Get PR diff
+        id: pr_diff
+        env:
+          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+        run: |
+          # Get the PR number
+          PR_NUMBER="${{ github.event.pull_request.number }}"
+
+          # Get the full diff
+          gh pr diff $PR_NUMBER > pr_diff.txt
+
+          # Also get PR metadata
+          echo "PR_TITLE=${{ github.event.pull_request.title }}" >> $GITHUB_ENV
+          echo "PR_AUTHOR=${{ github.event.pull_request.user.login }}" >> $GITHUB_ENV
+          echo "PR_NUMBER=$PR_NUMBER" >> $GITHUB_ENV
+
+      - name: Get changed files list
+        id: changed_files
+        run: |
+          # Get list of changed files with their status
+          gh pr view ${{ env.PR_NUMBER }} --json files --jq '.files[] | "\(.path) (\(.additions) additions, \(.deletions) deletions)"' > changed_files.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Read review prompt
+        id: review_prompt
+        run: |
+          if [ -f "PR_REVIEW_PROMPT.md" ]; then
+            echo "Review prompt file found"
+          else
+            echo "Error: PR_REVIEW_PROMPT.md not found!"
+            exit 1
+          fi
+
+      - name: Review the code with claude
+        id: claude_review
+        env:
+          AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
+          BEDROCK_BASE_URL: ${{ secrets.ANTHROPIC_BEDROCK_BASE_URL }}
+        run: |
+         ./review.sh
+
+      - name: Post review comment
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Read the review
+          REVIEW=$(cat review.md)
+
+          # Check if we've already commented on this PR
+          EXISTING_COMMENT=$(gh api \
+            "repos/${{ github.repository }}/issues/${{ env.PR_NUMBER }}/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | contains("## Python 2 → 3 Migration Review"))) | .id' \
+            | head -1)
+
+          if [ -n "$EXISTING_COMMENT" ]; then
+            echo "Updating existing comment: $EXISTING_COMMENT"
+            gh api \
+              --method PATCH \
+              "repos/${{ github.repository }}/issues/comments/$EXISTING_COMMENT" \
+              -f body="$REVIEW" \
+              > /dev/null
+          else
+            echo "Creating new comment"
+            gh pr comment ${{ env.PR_NUMBER }} --body "$REVIEW"
+          fi
+
+      - name: Upload review artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr-review
+          path: |
+            review.md
+            pr_diff.txt
+            changed_files.txt
+            request_final.json
+            response.json
+          retention-days: 30
